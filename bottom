@@ -1,0 +1,517 @@
+
+/*
+  SMART CHAIR - CONTROLE DE GIRO E ATIVACAO
+  ESP32 DevKit V1 + MPU6050 + BOTAO
+
+  MPU6050:
+  SDA -> GPIO 25
+  SCL -> GPIO 26
+  Endereco I2C: 0x68
+
+  BOTAO:
+  Terminal 1 -> GPIO 27
+  Terminal 2 -> GND
+
+  Comunicacao:
+  ESP32 -> Bluetooth Classico -> Raspberry Pi
+  Nome Bluetooth: SmartChair-ESP32
+*/
+
+#include "mpu6050.h"
+#include <BluetoothSerial.h>
+
+BluetoothSerial SerialBT;
+
+
+// ====================================================
+// CONFIGURACAO DO BOTAO
+// ====================================================
+
+const int PINO_BOTAO = 27;
+
+const unsigned long DEBOUNCE_MS = 50;
+
+// Tempo entre os comandos de parada enviados ao Raspberry
+const unsigned long INTERVALO_PARADA = 200;
+
+// Sistema inicia bloqueado por seguranca
+bool pulseiraAtiva = false;
+
+// Variaveis para debounce
+bool ultimaLeituraBotao = HIGH;
+bool estadoEstavelBotao = HIGH;
+
+unsigned long tempoMudancaBotao = 0;
+unsigned long ultimoEnvioParada = 0;
+
+
+// ====================================================
+// LIMITES DOS MOVIMENTOS
+// ====================================================
+
+// Eixo Z - esquerda e direita
+const float LIMITE_ESQUERDA = 40.0;
+const float LIMITE_DIREITA  = -40.0;
+
+// Eixo X - frente e tras
+const float LIMITE_FRENTE = -30.0;
+const float LIMITE_TRAS   = 40.0;
+
+// Angulo desejado para cada giro
+const float ANGULO_ALVO = 40.0;
+const float ANGULO_ALVOMenos = -40.0;
+
+// Tempo aguardando a cadeira parar
+const unsigned long TEMPO_PARADA = 500;
+
+
+// ====================================================
+// ESTADOS DO SISTEMA
+// ====================================================
+
+enum Estado {
+
+  AGUARDANDO,
+  GIRANDO_ESQUERDA,
+  GIRANDO_DIREITA,
+  RECALIBRANDO
+
+};
+
+Estado estado = AGUARDANDO;
+
+
+// ====================================================
+// VARIAVEIS DO GIRO
+// ====================================================
+
+float anguloInicial = 0;
+float diferencaAngulo = 0;
+
+unsigned long inicioParada = 0;
+
+
+// ====================================================
+// COMUNICACAO BLUETOOTH
+// ====================================================
+
+String ultimoComandoEnviado = "";
+
+
+// Envio normal: evita repeticao de comandos iguais
+void enviarComando(String comando) {
+
+  if (comando == ultimoComandoEnviado) {
+    return;
+  }
+
+  Serial.println(comando);
+
+  if (SerialBT.hasClient()) {
+    SerialBT.println(comando);
+  }
+
+  ultimoComandoEnviado = comando;
+
+}
+
+
+// Envio forcado: permite repetir o comando STOP
+// mesmo quando ele ja foi enviado anteriormente.
+
+void enviarComandoForcado(String comando) {
+
+  Serial.println(comando);
+
+  if (SerialBT.hasClient()) {
+    SerialBT.println(comando);
+  }
+
+  ultimoComandoEnviado = comando;
+
+}
+
+
+// ====================================================
+// SETUP
+// ====================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(1000);
+
+  // Configura botao com resistor interno
+  pinMode(PINO_BOTAO, INPUT_PULLUP);
+
+
+  // ==================================================
+  // INICIALIZACAO DO BLUETOOTH
+  // ==================================================
+
+  if (SerialBT.begin("SmartChair-ESP32")) {
+
+    Serial.println("Bluetooth iniciado!");
+    Serial.println("Nome: SmartChair-ESP32");
+
+  } else {
+
+    Serial.println("Erro ao iniciar Bluetooth!");
+
+  }
+
+
+  Serial.println();
+  Serial.println("====================================");
+  Serial.println("       SMART CHAIR - MPU6050");
+  Serial.println("====================================");
+
+
+  // Inicializa o sensor
+  mpu_begin();
+
+  Serial.println("MPU6050 inicializado.");
+
+
+  // ==================================================
+  // CALIBRACAO INICIAL
+  // ==================================================
+
+  Serial.println();
+  Serial.println("Calibrando sensor...");
+  Serial.println("Mantenha o MPU parado!");
+
+  delay(2000);
+
+  mpu_calibrate(200);
+
+  mpu_reset();
+
+
+  Serial.println();
+  Serial.println("SENSOR CALIBRADO!");
+
+  Serial.println("PULSEIRA BLOQUEADA.");
+  Serial.println("Pressione o botao para ativar.");
+
+  Serial.println();
+
+}
+
+
+// ====================================================
+// LOOP PRINCIPAL
+// ====================================================
+
+void loop() {
+
+
+  // ==================================================
+  // LEITURA DO BOTAO
+  // ==================================================
+
+  bool leituraBotao = digitalRead(PINO_BOTAO);
+
+
+  // Detecta mudanca na leitura
+  if (leituraBotao != ultimaLeituraBotao) {
+
+    ultimaLeituraBotao = leituraBotao;
+
+    tempoMudancaBotao = millis();
+
+  }
+
+
+  // Verifica se a leitura permaneceu estavel
+  if (millis() - tempoMudancaBotao >= DEBOUNCE_MS) {
+
+    if (leituraBotao != estadoEstavelBotao) {
+
+      estadoEstavelBotao = leituraBotao;
+
+
+      // Executa somente quando o botao e pressionado
+      if (estadoEstavelBotao == LOW) {
+
+        pulseiraAtiva = !pulseiraAtiva;
+
+
+        // ==========================================
+        // BLOQUEAR PULSEIRA
+        // ==========================================
+
+        if (!pulseiraAtiva) {
+
+          Serial.println();
+          Serial.println("================================");
+          Serial.println("PULSEIRA DESATIVADA!");
+          Serial.println("ENVIANDO COMANDO DE PARADA.");
+          Serial.println("================================");
+
+
+          // Interrompe qualquer estado de movimento
+          estado = AGUARDANDO;
+
+          anguloInicial = 0;
+          diferencaAngulo = 0;
+
+
+          // Envia parada imediatamente
+          enviarComandoForcado("MOVIMENTO,PARADO");
+
+          ultimoEnvioParada = millis();
+
+        }
+
+
+        // ==========================================
+        // DESBLOQUEAR PULSEIRA
+        // ==========================================
+
+        else {
+
+          Serial.println();
+          Serial.println("================================");
+          Serial.println("PULSEIRA ATIVADA!");
+          Serial.println("RECALIBRANDO SENSOR...");
+          Serial.println("================================");
+
+
+          // Mantem a cadeira parada durante a ativacao
+          enviarComandoForcado("MOVIMENTO,PARADO");
+
+
+          // Garante que nenhum giro anterior continue
+          estado = AGUARDANDO;
+
+          anguloInicial = 0;
+          diferencaAngulo = 0;
+
+
+          // Recalibra somente o giroscopio
+          // Mantenha a pulseira parada durante este processo
+          mpu_calibrateGyro(200);
+
+          // Zera a referencia angular
+          mpu_reset();
+
+
+          // Libera o envio de novos comandos
+          ultimoComandoEnviado = "";
+
+
+          Serial.println("SENSOR RECALIBRADO!");
+          Serial.println("MOVIMENTOS LIBERADOS.");
+
+        }
+
+      }
+
+    }
+
+  }
+
+
+  // ==================================================
+  // SISTEMA BLOQUEADO
+  // ==================================================
+
+  if (!pulseiraAtiva) {
+
+    // Reenvia STOP periodicamente
+    // para manter a cadeira parada no Raspberry
+
+    if (millis() - ultimoEnvioParada >= INTERVALO_PARADA) {
+
+      enviarComandoForcado("MOVIMENTO,PARADO");
+
+      ultimoEnvioParada = millis();
+
+    }
+
+    delay(20);
+
+    return;
+
+  }
+
+
+  // ==================================================
+  // ATUALIZACAO DO MPU6050
+  // ==================================================
+
+  if (estado != RECALIBRANDO) {
+
+    mpu_loop();
+
+  }
+
+  float roll = getAngleX();
+  float yaw = getAngleZ();
+
+
+  // ==================================================
+  // MAQUINA DE ESTADOS ORIGINAL
+  // ==================================================
+
+  switch (estado) {
+
+
+    // ================================================
+    // AGUARDANDO NOVO COMANDO
+    // ================================================
+
+    case AGUARDANDO:
+
+      diferencaAngulo = 0;
+
+
+      // GIRO PARA ESQUERDA
+      if (yaw > LIMITE_ESQUERDA) {
+
+        anguloInicial = yaw;
+
+        estado = GIRANDO_ESQUERDA;
+
+        enviarComando("COMANDO,ESQUERDA");
+
+        Serial.println("Iniciando giro para esquerda.");
+
+      }
+
+
+      // GIRO PARA DIREITA
+      else if (yaw < LIMITE_DIREITA) {
+
+        anguloInicial = yaw;
+
+        estado = GIRANDO_DIREITA;
+
+        enviarComando("COMANDO,DIREITA");
+
+        Serial.println("Iniciando giro para direita.");
+
+      }
+
+
+      // MOVIMENTO PARA FRENTE
+      else if (roll < LIMITE_FRENTE) {
+
+        enviarComando("MOVIMENTO,FRENTE");
+
+      }
+
+
+      // MOVIMENTO PARA TRAS
+      else if (roll > LIMITE_TRAS) {
+
+        enviarComando("MOVIMENTO,TRAS");
+
+      }
+
+
+      // PARADO
+      else {
+
+        enviarComando("MOVIMENTO,PARADO");
+
+      }
+
+      break;
+
+
+    // ================================================
+    // GIRO PARA ESQUERDA
+    // ================================================
+
+    case GIRANDO_ESQUERDA:
+
+      diferencaAngulo = yaw - anguloInicial;
+
+      Serial.print("GIRANDO ESQUERDA | ANGULO: ");
+
+      Serial.println(diferencaAngulo, 2);
+
+
+      if (diferencaAngulo >= ANGULO_ALVO ||
+          diferencaAngulo <= ANGULO_ALVOMenos) {
+
+        enviarComando("COMANDO,PARAR");
+
+        Serial.println("Giro concluido.");
+
+        inicioParada = millis();
+
+        estado = RECALIBRANDO;
+
+      }
+
+      break;
+
+
+    // ================================================
+    // GIRO PARA DIREITA
+    // ================================================
+
+    case GIRANDO_DIREITA:
+
+      diferencaAngulo = anguloInicial - yaw;
+
+      Serial.print("GIRANDO DIREITA | ANGULO: ");
+
+      Serial.println(diferencaAngulo, 2);
+
+
+      if (diferencaAngulo >= ANGULO_ALVO) {
+
+        enviarComando("COMANDO,PARAR");
+
+        Serial.println("Giro concluido.");
+
+        inicioParada = millis();
+
+        estado = RECALIBRANDO;
+
+      }
+
+      break;
+
+
+    // ================================================
+    // RECALIBRACAO DO SENSOR
+    // ================================================
+
+    case RECALIBRANDO:
+
+      if (millis() - inicioParada >= TEMPO_PARADA) {
+
+        Serial.println();
+        Serial.println("Iniciando recalibracao...");
+
+        mpu_calibrateGyro(200);
+
+        mpu_reset();
+
+        anguloInicial = 0;
+        diferencaAngulo = 0;
+
+        Serial.println("Recalibracao concluida!");
+
+        Serial.println("Novo comando liberado.");
+
+        ultimoComandoEnviado = "";
+
+        estado = AGUARDANDO;
+
+      }
+
+      break;
+
+  }
+
+
+  delay(20);
+
+}
